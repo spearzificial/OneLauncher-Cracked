@@ -165,16 +165,23 @@ fn offline_card(
 ) -> impl IntoElement {
     rect()
         .vertical()
+        .width(Size::fill())
         .spacing(12.)
         .cross_align(Alignment::Start)
         .child(
             rect()
                 .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
                 .spacing(8.)
                 .cross_align(Alignment::Center)
-                .child(TextInput::new(username).placeholder(t(
-                    "oneclient.settings.accounts.offline.username_placeholder",
-                )))
+                .child(
+                    TextInput::new(username)
+                        .width(Size::flex(1.0))
+                        .placeholder(t(
+                            "oneclient.settings.accounts.offline.username_placeholder",
+                        )),
+                )
                 .child(
                     Button::new()
                         .secondary()
@@ -192,4 +199,48 @@ fn offline_card(
                 .into_element()
         }))
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    const CARD_WIDTH: f32 = 700.;
+
+    fn card() -> impl IntoElement {
+        let username = use_state(String::new);
+        rect()
+            .width(Size::px(CARD_WIDTH))
+            .height(Size::px(300.))
+            .child(offline_card(username, None, |_| {}))
+    }
+
+    #[test]
+    fn add_offline_button_keeps_its_label_on_one_line() {
+        let mut test = launch_test(card);
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+
+        let area = test
+            .find(|node, element| {
+                Label::try_downcast(element)
+                    .filter(|label| label.text.as_ref() == "Add offline")
+                    .map(|_| node.layout().area)
+            })
+            .expect("the Add offline button should be mounted");
+
+        assert!(
+            area.height() < 40.,
+            "label wrapped onto several lines, height={}",
+            area.height()
+        );
+        assert!(
+            area.max_x() <= CARD_WIDTH,
+            "label overflows the card, right edge={}",
+            area.max_x()
+        );
+    }
 }
