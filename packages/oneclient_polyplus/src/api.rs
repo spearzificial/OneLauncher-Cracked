@@ -20,8 +20,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 static CLIENT: LazyLock<Result<reqwest::Client, String>> =
     LazyLock::new(|| build_socket_client().map_err(|err| err.to_string()));
 
-static TOKENS: LazyLock<Mutex<HashMap<(String, Uuid), (String, Instant)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type CachedTokens = HashMap<(String, Uuid), (String, Instant)>;
+
+static TOKENS: LazyLock<Mutex<CachedTokens>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +38,10 @@ pub enum BodySlot {
     Boots,
     Shoulder,
     Pet,
+    Tail,
+    Nameplate,
+    EffectA,
+    EffectB,
     #[serde(other)]
     Unknown,
 }
@@ -55,6 +60,8 @@ pub enum CosmeticType {
     Boots,
     Shoulder,
     Pet,
+    Nameplate,
+    Effect,
     #[serde(other)]
     Unknown,
 }
@@ -72,6 +79,9 @@ impl CosmeticType {
             Self::Boots => Some(BodySlot::Boots),
             Self::Shoulder => Some(BodySlot::Shoulder),
             Self::Pet => Some(BodySlot::Pet),
+            Self::Nameplate => Some(BodySlot::Nameplate),
+            // Moments only allow `effect_b`, which their `allowed_slots` say
+            Self::Effect => Some(BodySlot::EffectA),
             Self::Emote | Self::Unknown => None,
         }
     }
@@ -89,13 +99,21 @@ pub struct CosmeticVariant {
     pub url: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// The colorway or nameplate variant this picks from a shared bundle
+    #[serde(default)]
+    pub variant_key: Option<String>,
     #[serde(default)]
     pub hash: String,
 }
 
+/// Group ids and ungrouped cosmetic ids overlap, so an id alone is ambiguous
+pub type GroupKey = (i32, bool);
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CosmeticGroup {
     pub id: i32,
+    #[serde(default)]
+    pub grouped: bool,
     #[serde(rename = "type")]
     pub kind: CosmeticType,
     pub name: String,
@@ -106,6 +124,10 @@ pub struct CosmeticGroup {
 }
 
 impl CosmeticGroup {
+    pub fn key(&self) -> GroupKey {
+        (self.id, self.grouped)
+    }
+
     pub fn ui_variants(&self) -> Vec<&CosmeticVariant> {
         let mut seen: Vec<&str> = Vec::new();
         let mut out = Vec::new();
@@ -433,7 +455,8 @@ pub async fn cape_texture(url: &str) -> Result<Bytes, PlusError> {
         let file = name.rsplit('/').next().unwrap_or(name);
         let texture = !name.contains("__MACOSX")
             && !file.starts_with("._")
-            && file.to_ascii_lowercase().ends_with(".png");
+            && file.to_ascii_lowercase().ends_with(".png")
+            && !file.to_ascii_lowercase().ends_with(".idx.png");
         let preferred = name.starts_with("textures/") || name.contains("/textures/");
         texture.then_some(u8::from(!preferred))
     })
@@ -456,7 +479,7 @@ pub async fn bundle_files(url: &str) -> Result<Vec<(String, Bytes)>, PlusError> 
         return Ok(vec![(name.to_string(), bytes)]);
     }
 
-    let entries = polyio::read_zip_bytes_entries(bytes.to_vec())
+    let entries = polyio::read_zip_bytes_entries(bytes.to_vec(), |_| true)
         .await
         .map_err(|err| PlusError::Asset(err.to_string()))?;
     Ok(entries
@@ -488,6 +511,9 @@ pub struct StoreVariant {
     pub asset_id: Option<i32>,
     #[serde(default)]
     pub cover_asset_id: Option<i32>,
+    /// Looping animated WebP for cosmetics that move
+    #[serde(default)]
+    pub preview_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -533,6 +559,8 @@ pub struct StoreItem {
     #[serde(default)]
     pub cover_asset_id: Option<i32>,
     #[serde(default)]
+    pub preview_url: Option<String>,
+    #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub tags: StoreTags,
@@ -551,6 +579,7 @@ impl StoreItem {
                 variant_order: 0,
                 asset_id: self.asset_id,
                 cover_asset_id: self.cover_asset_id,
+                preview_url: self.preview_url.clone(),
             }],
         }
     }
@@ -593,6 +622,24 @@ impl StoreItem {
 struct StoreSearch {
     #[serde(default)]
     results: Vec<StoreItem>,
+}
+
+/// One row of the search bar's live dropdown
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StoreSuggestion {
+    /// The representative variant, the same id `/cosmetics/search` returns
+    pub id: i32,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: CosmeticType,
+    #[serde(default)]
+    pub cover_asset_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct SuggestResponse {
+    #[serde(default)]
+    cosmetics: Vec<StoreSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -641,8 +688,11 @@ struct StoreView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct CheckoutResponse {
-    url: String,
+pub struct Checkout {
+    pub url: String,
+    /// The basket was free and already granted, so there is nothing to open
+    #[serde(default)]
+    pub completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -729,6 +779,15 @@ pub async fn search_store(
         .results)
 }
 
+/// Best store matches for `text` while typing, up to 5
+pub async fn suggest_store(text: &str) -> Result<Vec<StoreSuggestion>, PlusError> {
+    Ok(
+        get_public::<SuggestResponse>("/cosmetics/suggest", &[("text", text.to_string())])
+            .await?
+            .cosmetics,
+    )
+}
+
 pub async fn search_bundles(per_page: u32) -> Result<Vec<BundleInfo>, PlusError> {
     let query = [("nb", per_page.clamp(1, 100).to_string())];
     Ok(get_public::<BundleSearch>("/bundles/search", &query)
@@ -748,19 +807,12 @@ pub async fn store_product_id(id: i32) -> Result<Option<String>, PlusError> {
 pub async fn create_checkout(
     account: &MinecraftAccount,
     products: &[String],
-) -> Result<String, PlusError> {
+) -> Result<Checkout, PlusError> {
     let body = serde_json::json!({
         "player": account.id.hyphenated().to_string(),
         "products": products,
     });
-    Ok(json_authorized::<CheckoutResponse>(
-        account,
-        Method::POST,
-        "/v1/checkout/create",
-        Some(&body),
-    )
-    .await?
-    .url)
+    json_authorized(account, Method::POST, "/v1/checkout/create", Some(&body)).await
 }
 
 pub async fn transactions(account: &MinecraftAccount) -> Result<Vec<Transaction>, PlusError> {
@@ -790,7 +842,7 @@ pub async fn swatch_art(url: &str, cape: bool) -> Result<SwatchArt, PlusError> {
         .map_err(|err| PlusError::Asset(err.to_string()))?
 }
 
-fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
+pub fn build_swatch(bytes: &[u8], cape: bool) -> Result<SwatchArt, PlusError> {
     let image = image::load_from_memory(bytes)
         .map_err(|err| PlusError::Asset(err.to_string()))?
         .to_rgba8();
@@ -871,7 +923,7 @@ mod tests {
                 "variants": [{"id": 9, "name": "Blue", "allowed_slots": ["cape"], "hash": "x",
                     "cover_url": "https://example.com/c.png"}]
             }, {
-                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["tail"], "variants": []
+                "id": 5, "type": "future_thing", "name": "New", "allowed_slots": ["future_slot"], "variants": []
             }],
             "emotes": [{"id": 30, "name": "Wave", "hash": "y"}],
             "equipped": {"cape": 9},
@@ -887,6 +939,27 @@ mod tests {
             player.cosmetics[0].variants[0].cover_url.as_deref(),
             Some("https://example.com/c.png")
         );
+    }
+
+    #[test]
+    fn parses_nameplates_and_effects() {
+        let json = r#"{"cosmetics": [
+            {"id": 4, "grouped": true, "type": "nameplate", "name": "Plate", "allowed_slots": ["nameplate"],
+             "variants": [{"id": 9, "name": "Gold", "allowed_slots": ["nameplate"], "variant_key": "gold"}]},
+            {"id": 4, "grouped": false, "type": "effect", "name": "Moment", "allowed_slots": ["effect_b"],
+             "variants": [{"id": 4, "name": "Moment", "allowed_slots": ["effect_b"]}]}
+        ], "equipped": {"nameplate": 9, "effect_a": 1, "effect_b": 4, "tail": 2}}"#;
+        let player: PlayerCosmetics = serde_json::from_str(json).unwrap();
+        let [plate, moment] = &player.cosmetics[..] else {
+            panic!("expected two groups");
+        };
+        assert_ne!(plate.key(), moment.key());
+        assert_eq!(plate.kind, CosmeticType::Nameplate);
+        assert_eq!(plate.variants[0].variant_key.as_deref(), Some("gold"));
+        assert_eq!(moment.kind, CosmeticType::Effect);
+        assert_eq!(player.equipped.len(), 4);
+        assert_eq!(player.equipped.get(&BodySlot::EffectB), Some(&4));
+        assert_eq!(player.equipped.get(&BodySlot::Tail), Some(&2));
     }
 
     #[test]

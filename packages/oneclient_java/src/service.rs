@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt};
 use oneclient_net::RequestClient;
@@ -9,6 +9,7 @@ use oneclient_net::RequestClient;
 use crate::checker::{self, JavaCheckInfo};
 use crate::data::{JavaPackage, JavaRuntime};
 use crate::error::{JavaError, JavaResult};
+use crate::platform::{self, HostArch, HostTarget};
 use crate::resolve::resolve_java_executable;
 use crate::store::JavaStore;
 use crate::vendors::{self, JavaVendor};
@@ -20,9 +21,16 @@ pub const JAVA_CHOICE_FOLDER: &str = "java.folder";
 /// Tells the front-end to show its vendor list rather than another picker
 pub const JAVA_VENDOR_HINT: &str = "java-vendor";
 
+pub const LEGACY_MACOS_CHOICE_DOWNGRADE: &str = "java.legacy_macos.downgrade";
+pub const LEGACY_MACOS_CHOICE_KEEP: &str = "java.legacy_macos.keep";
+/// Newest Java whose AWT still loads on macOS 10.x
+pub const LEGACY_MACOS_MAX_MAJOR: u32 = 21;
+
 pub const INSTALLABLE_MAJORS: &[u32] = &[8, 11, 16, 17, 18, 19, 20, 21, 22, 23];
 
-pub const PROBE_VERSION: u32 = 1;
+pub const PROBE_VERSION: u32 = 2;
+
+const PATCH_FLOORS: &[(u32, &[u32])] = &[(25, &[25, 0, 5])];
 
 const _: () = assert!(PROBE_VERSION > 0);
 
@@ -61,7 +69,15 @@ impl JavaService {
 
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
-        Ok(self.store.list().await?)
+        let mut runtimes = Vec::new();
+        for runtime in self.store.list().await? {
+            if runtime.probe_version == PROBE_VERSION {
+                runtimes.push(runtime);
+            } else if let Some(runtime) = self.revalidate(runtime).await? {
+                runtimes.push(runtime);
+            }
+        }
+        Ok(runtimes)
     }
 
     /// Checks if file wasn't deleted manually
@@ -97,17 +113,17 @@ impl JavaService {
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
-        if runtime.probe_version == PROBE_VERSION {
-            if Path::new(&runtime.absolute_path).is_file() {
-                return Ok(Some(runtime));
-            }
-
+        if !Path::new(&runtime.absolute_path).is_file() {
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
             return Ok(None);
+        }
+
+        if runtime.probe_version == PROBE_VERSION {
+            return Ok(Some(runtime));
         }
 
         match checker::check_java_runtime(runtime.absolute_path.clone()).await {
@@ -169,7 +185,9 @@ impl JavaService {
             return Ok(None);
         };
 
-        provider.latest_package_by_major(major, &self.net).await
+        provider
+            .latest_package_by_major(major, &HostTarget::runtime_arches(), &self.net)
+            .await
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -209,50 +227,113 @@ impl JavaService {
     pub async fn prepare(
         &self,
         major: u32,
+        native_ok: bool,
         search_system: bool,
         auto_install: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        let recorded = self.best_recorded_for_major(major).await?;
+        let recorded = self.best_recorded_for_major(major, native_ok).await?;
 
         if let Some(runtime) = &recorded
             && runtime.is_jdk
+            && !below_patch_floor(&runtime.version)
         {
-            return Ok(runtime.clone());
+            return Ok(self
+                .prefer_native(runtime.clone(), native_ok, search_system, progress)
+                .await);
         }
 
-        if search_system {
-            let located = crate::locate::locate_java().await?;
-            self.register_located(&located).await?;
+        let mut chosen = recorded;
+        if search_system
+            && let Some(better) = self
+                .locate_better(major, native_ok, chosen.as_ref())
+                .await?
+        {
+            chosen = Some(better);
+        }
 
-            // A located runtime only displaces a recorded one by being a JDK
-            if let Some((path, info)) = crate::locate::best_for_major(&located, major)
-                && (info.is_jdk || recorded.is_none())
-            {
-                return self.persist(path, info).await;
+        if let Some(runtime) = chosen {
+            if below_patch_floor(&runtime.version) {
+                match self.download_and_register(major, native_ok, progress).await {
+                    Ok(fixed) if !below_patch_floor(&fixed.version) => return Ok(fixed),
+                    Ok(fixed) => tracing::warn!(
+                        version = %runtime.version,
+                        downloaded = %fixed.version,
+                        "keeping a Java build with known GC bugs, the download has them too"
+                    ),
+                    Err(err) => tracing::warn!(
+                        version = %runtime.version,
+                        "keeping a Java build with known GC bugs, no newer one installed: {err}"
+                    ),
+                }
             }
-        }
-
-        if let Some(runtime) = recorded {
-            return Ok(runtime);
+            return Ok(self
+                .prefer_native(runtime, native_ok, false, progress)
+                .await);
         }
 
         if auto_install {
-            return self.download_and_register(major, progress).await;
+            return self.download_and_register(major, native_ok, progress).await;
         }
 
-        self.prompt_and_install(major, progress).await
+        self.prompt_and_install(major, native_ok, progress).await
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, runtime, progress), fields(path = %runtime.absolute_path))]
+    pub async fn replace_below_floor(
+        &self,
+        runtime: JavaRuntime,
+        native_ok: bool,
+        search_system: bool,
+        progress: Option<&GroupedProgressSession>,
+    ) -> JavaRuntime {
+        if !below_patch_floor(&runtime.version) {
+            return runtime;
+        }
+
+        // A pin on an emulated Java is a choice, so its replacement stays emulated
+        let native_ok = native_ok && platform::runs_natively(&runtime.os_arch);
+
+        match self
+            .prepare(runtime.major, native_ok, search_system, true, progress)
+            .await
+        {
+            Ok(fixed) if !below_patch_floor(&fixed.version) => {
+                tracing::info!(
+                    from = %runtime.version,
+                    to = %fixed.version,
+                    path = %fixed.absolute_path,
+                    "pinned Java build has known GC bugs; launching with a fixed one"
+                );
+                fixed
+            }
+            Ok(_) => runtime,
+            Err(err) => {
+                tracing::warn!(
+                    version = %runtime.version,
+                    "pinned Java build has known GC bugs and no fixed one is available: {err}"
+                );
+                runtime
+            }
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
-    async fn best_recorded_for_major(&self, major: u32) -> JavaResult<Option<JavaRuntime>> {
+    async fn best_recorded_for_major(
+        &self,
+        major: u32,
+        native_ok: bool,
+    ) -> JavaResult<Option<JavaRuntime>> {
         let preferred = vendors::default_vendor();
 
         let mut candidates: Vec<JavaRuntime> = self
             .list_runtimes()
             .await?
             .into_iter()
-            .filter(|runtime| runtime.major == major)
+            .filter(|runtime| {
+                runtime.major == major
+                    && !platform::wrong_arch_for_game(&runtime.os_arch, native_ok)
+            })
             .collect();
 
         candidates.sort_by_key(|a| std::cmp::Reverse(pick_order(a, &preferred)));
@@ -266,13 +347,87 @@ impl JavaService {
         Ok(None)
     }
 
+    async fn prefer_native(
+        &self,
+        runtime: JavaRuntime,
+        native_ok: bool,
+        search_system: bool,
+        progress: Option<&GroupedProgressSession>,
+    ) -> JavaRuntime {
+        if !native_ok || platform::runs_natively(&runtime.os_arch) {
+            return runtime;
+        }
+        self.install_native(&runtime, search_system, progress)
+            .await
+            .unwrap_or(runtime)
+    }
+
+    async fn locate_better(
+        &self,
+        major: u32,
+        native_ok: bool,
+        current: Option<&JavaRuntime>,
+    ) -> JavaResult<Option<JavaRuntime>> {
+        let located = crate::locate::locate_java().await?;
+        self.register_located(&located).await?;
+        let usable: Vec<_> = located
+            .into_iter()
+            .filter(|(_, info)| !platform::wrong_arch_for_game(&info.os_arch, native_ok))
+            .collect();
+
+        match crate::locate::best_for_major(&usable, major) {
+            Some((path, info)) if current.is_none_or(|runtime| displaces(info, runtime)) => {
+                self.persist(path, info).await.map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn install_native(
+        &self,
+        current: &JavaRuntime,
+        search_system: bool,
+        progress: Option<&GroupedProgressSession>,
+    ) -> Option<JavaRuntime> {
+        static UNAVAILABLE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+        let major = current.major;
+        // No vendor ships an ARM64 build that old for Windows
+        let never_native = cfg!(windows) && major < 11;
+        if never_native
+            || HostTarget::native().arch == HostTarget::fallback_arch()
+            || UNAVAILABLE.lock().unwrap().contains(&major)
+        {
+            return None;
+        }
+
+        if search_system {
+            match self.locate_better(major, true, Some(current)).await {
+                Ok(Some(native)) => return Some(native),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(major, "could not scan for a native Java: {err}"),
+            }
+        }
+
+        match self
+            .download_for_arches(major, &[HostTarget::native().arch], true, progress)
+            .await
+        {
+            Ok(runtime) => Some(runtime),
+            Err(err) => {
+                tracing::info!(major, "keeping the emulated Java runtime: {err}");
+                UNAVAILABLE.lock().unwrap().insert(major);
+                None
+            }
+        }
+    }
+
     #[tracing::instrument(skip(self, progress))]
     pub async fn install_runtime(
         &self,
         major: u32,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        self.download_and_register(major, progress).await
+        self.download_and_register(major, true, progress).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -281,7 +436,7 @@ impl JavaService {
         vendor: &JavaVendor,
         major: u32,
     ) -> JavaResult<JavaRuntime> {
-        self.install_vendor_runtime(vendor, major, None).await
+        self.install_vendor_runtime(vendor, major, true, None).await
     }
 
     #[tracing::instrument(level = "debug", skip(self, progress))]
@@ -289,11 +444,12 @@ impl JavaService {
         &self,
         vendor: &JavaVendor,
         major: u32,
+        native_ok: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
         let provider = provider_for_vendor(vendor).ok_or(JavaError::PackageNotFound { major })?;
         let package = provider
-            .latest_package_by_major(major, &self.net)
+            .latest_package_by_major(major, &runtime_arches(native_ok), &self.net)
             .await?
             .ok_or(JavaError::PackageNotFound { major })?;
 
@@ -309,9 +465,80 @@ impl JavaService {
         self.register_checked(&executable, Some(major)).await
     }
 
+    /// Java 22+ builds need macOS 11 for AWT, so on 10.x the game starts and
+    /// then dies on `libawt.dylib`. Java 21 still runs older game versions
+    /// there, so the swap is only offered when the game's `required_major`
+    /// allows it. The app localizes this prompt by its choice ids
+    pub async fn check_legacy_macos(
+        &self,
+        runtime: JavaRuntime,
+        required_major: Option<u32>,
+        native_ok: bool,
+        search_system: bool,
+    ) -> JavaResult<JavaRuntime> {
+        if runtime.major <= LEGACY_MACOS_MAX_MAJOR || !crate::platform::is_legacy_macos() {
+            return Ok(runtime);
+        }
+
+        let major = runtime.major;
+        let can_downgrade =
+            required_major.is_none_or(|required| required <= LEGACY_MACOS_MAX_MAJOR);
+        let warning = format!(
+            "Java {major} needs macOS 11 or newer for its graphics libraries, so the game will likely crash on startup."
+        );
+        let mut prompt = if can_downgrade {
+            Prompt::new(
+                "Java may crash on this macOS version",
+                format!(
+                    "{warning} Java {LEGACY_MACOS_MAX_MAJOR} works on older macOS. Use it for this launch? \
+                     To stop seeing this, pick Java {LEGACY_MACOS_MAX_MAJOR} in this cluster's Java settings."
+                ),
+            )
+            .option(
+                Choice::primary(
+                    LEGACY_MACOS_CHOICE_DOWNGRADE,
+                    format!("Use Java {LEGACY_MACOS_MAX_MAJOR}"),
+                ),
+                true,
+            )
+        } else {
+            Prompt::new(
+                "Java may crash on this macOS version",
+                format!(
+                    "{warning} This version of the game needs a newer Java, so no older one can stand in."
+                ),
+            )
+        };
+        prompt = prompt
+            .option(
+                Choice::new(
+                    LEGACY_MACOS_CHOICE_KEEP,
+                    format!("Launch with Java {major}"),
+                ),
+                false,
+            )
+            .dismiss("Cancel");
+
+        match self.events.ask(prompt).await? {
+            Some(chosen) if chosen.value => {
+                self.prepare(
+                    LEGACY_MACOS_MAX_MAJOR,
+                    native_ok,
+                    search_system,
+                    false,
+                    None,
+                )
+                .await
+            }
+            Some(_) => Ok(runtime),
+            None => Err(JavaError::Cancelled),
+        }
+    }
+
     async fn prompt_and_install(
         &self,
         major: u32,
+        native_ok: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
         let prompt = Prompt::new(
@@ -340,9 +567,10 @@ impl JavaService {
                 Some(vendor) => {
                     let vendor = JavaVendor::from_str(vendor)
                         .unwrap_or_else(|_| JavaVendor::Other(vendor.to_string()));
-                    self.install_vendor_runtime(&vendor, major, progress).await
+                    self.install_vendor_runtime(&vendor, major, native_ok, progress)
+                        .await
                 }
-                None => self.download_and_register(major, progress).await,
+                None => self.download_and_register(major, native_ok, progress).await,
             },
             JavaPromptAnswer::PickFolder => match chosen.folder() {
                 Some(folder) => {
@@ -358,21 +586,45 @@ impl JavaService {
     async fn download_and_register(
         &self,
         major: u32,
+        native_ok: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        for provider in vendors::runtime_providers() {
+        self.download_for_arches(major, &runtime_arches(native_ok), false, progress)
+            .await
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, progress))]
+    async fn download_for_arches(
+        &self,
+        major: u32,
+        arches: &[HostArch],
+        fixed_only: bool,
+        progress: Option<&GroupedProgressSession>,
+    ) -> JavaResult<JavaRuntime> {
+        let attempts: Vec<_> = arches
+            .iter()
+            .flat_map(|&arch| {
+                vendors::runtime_providers()
+                    .into_iter()
+                    .map(move |p| (p, arch))
+            })
+            .collect();
+        for (provider, arch) in attempts {
             let vendor = provider.vendor();
 
-            let packages = provider.list_packages(Some(major), &self.net).await;
+            let packages = provider
+                .list_arch_packages(Some(major), arch, &self.net)
+                .await;
             let package = match &packages {
                 Ok(packages) => match packages
                     .iter()
                     .find(|p| p.java_version.first() == Some(&major))
                     .or_else(|| packages.first())
+                    .filter(|p| !fixed_only || !numbers_below_patch_floor(&p.java_version))
                 {
                     Some(package) => package,
                     None => {
-                        tracing::warn!(?vendor, major, "no packages found");
+                        tracing::warn!(?vendor, major, ?arch, "no packages found");
                         continue;
                     }
                 },
@@ -382,7 +634,7 @@ impl JavaService {
                 }
             };
 
-            tracing::info!(?vendor, major, "downloading Java runtime");
+            tracing::info!(?vendor, major, ?arch, "downloading Java runtime");
             match provider
                 .install_package(package, &self.net, &self.events, progress)
                 .await
@@ -449,14 +701,48 @@ impl JavaService {
     }
 }
 
-/// Ranked highest-first the default vendor beats every other, a kit beats a
-/// runtime of the same vendor, and only then does the newest build win
-fn pick_order(runtime: &JavaRuntime, preferred: &JavaVendor) -> (bool, bool, Vec<u32>) {
+fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
+    if native_ok {
+        HostTarget::runtime_arches()
+    } else {
+        vec![HostTarget::fallback_arch()]
+    }
+}
+
+/// A located runtime displaces a recorded one by being a fixed build
+/// first, a native one second and a JDK third
+fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
     (
+        !below_patch_floor(&info.version),
+        platform::runs_natively(&info.os_arch),
+        info.is_jdk,
+    ) > (
+        !below_patch_floor(&runtime.version),
+        platform::runs_natively(&runtime.os_arch),
+        runtime.is_jdk,
+    )
+}
+
+fn pick_order(runtime: &JavaRuntime, preferred: &JavaVendor) -> (bool, bool, bool, bool, Vec<u32>) {
+    (
+        !below_patch_floor(&runtime.version),
+        platform::runs_natively(&runtime.os_arch),
         &runtime.vendor == preferred,
         runtime.is_jdk,
         version_key(&runtime.version),
     )
+}
+
+#[must_use]
+pub(crate) fn below_patch_floor(version: &str) -> bool {
+    parse_major_version(version).is_ok() && numbers_below_patch_floor(&version_key(version))
+}
+
+fn numbers_below_patch_floor(version: &[u32]) -> bool {
+    PATCH_FLOORS
+        .iter()
+        .find(|(floor_major, _)| version.first() == Some(floor_major))
+        .is_some_and(|(_, floor)| version < *floor)
 }
 
 /// `21.0.9` sorts above `21.0.12` as text which is backwards so the components
@@ -499,6 +785,29 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stale_probe_with_a_missing_executable_is_forgotten() {
+        let store = crate::store::MemoryJavaStore::new();
+        let runtime = JavaRuntime {
+            absolute_path: "/oneclient/missing/bin/java".into(),
+            major: 25,
+            version: "25.0.5".into(),
+            vendor: JavaVendor::Zulu,
+            os_arch: "aarch64".into(),
+            is_jdk: true,
+            probe_version: PROBE_VERSION - 1,
+        };
+        store.upsert(&runtime).await.unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        assert!(service.revalidate(runtime).await.unwrap().is_none());
+        assert!(store.list().await.unwrap().is_empty());
+    }
 
     #[test]
     fn legacy_versions_take_the_second_component() {
@@ -547,6 +856,68 @@ mod tests {
     fn patch_numbers_are_compared_as_numbers_not_as_text() {
         assert!(version_key("21.0.12") > version_key("21.0.9"));
         assert_eq!(version_key("1.8.0_412"), vec![1, 8, 0, 412]);
+    }
+
+    #[test]
+    fn builds_below_the_patch_floor_are_flagged() {
+        assert!(below_patch_floor("25"));
+        assert!(below_patch_floor("25.0.2"));
+        assert!(below_patch_floor("25.0.4"));
+        assert!(!below_patch_floor("25.0.5"));
+        assert!(!below_patch_floor("25.0.5.1"));
+        assert!(!below_patch_floor("25.0.12"));
+        assert!(!below_patch_floor("21.0.1"));
+        assert!(!below_patch_floor("26"));
+    }
+
+    #[test]
+    fn only_a_fixed_native_build_displaces_a_fixed_emulated_jdk() {
+        let native = HostTarget::native().arch;
+        let other = match native {
+            HostArch::X86_64 => HostArch::Aarch64,
+            _ => HostArch::X86_64,
+        };
+        let recorded = JavaRuntime {
+            absolute_path: "/emulated/bin/java".into(),
+            major: 25,
+            version: "25.0.5".into(),
+            vendor: JavaVendor::Zulu,
+            os_arch: other.os_arch().into(),
+            is_jdk: true,
+            probe_version: PROBE_VERSION,
+        };
+        let located = |version: &str, arch: HostArch, is_jdk| JavaCheckInfo {
+            version: version.into(),
+            vendor: "Azul Systems, Inc.".into(),
+            os_arch: arch.os_arch().into(),
+            is_jdk,
+        };
+
+        assert!(displaces(&located("25.0.5", native, true), &recorded));
+        assert!(displaces(&located("25.0.5", native, false), &recorded));
+        assert!(!displaces(&located("25.0.4", native, true), &recorded));
+        assert!(!displaces(&located("25.0.6", other, true), &recorded));
+    }
+
+    #[test]
+    fn package_versions_below_the_patch_floor_are_flagged() {
+        assert!(numbers_below_patch_floor(&[25, 0, 4, 1]));
+        assert!(!numbers_below_patch_floor(&[25, 0, 5]));
+        assert!(!numbers_below_patch_floor(&[21]));
+        assert!(!numbers_below_patch_floor(&[]));
+    }
+
+    #[test]
+    fn a_fixed_build_beats_the_default_vendor_and_a_jdk() {
+        let picked = best(
+            vec![
+                runtime(JavaVendor::Microsoft, "25.0.2", true),
+                runtime(JavaVendor::Zulu, "25.0.5", false),
+            ],
+            &JavaVendor::Microsoft,
+        );
+
+        assert_eq!(picked.version, "25.0.5");
     }
 
     #[test]

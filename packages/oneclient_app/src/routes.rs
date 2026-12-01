@@ -24,7 +24,7 @@ use crate::view::{
         },
     },
     onboarding::{
-        OnboardingAccount, OnboardingBundles, OnboardingLanguage, OnboardingLocation,
+        OnboardingAccount, OnboardingBundlePicker, OnboardingBundles, OnboardingLanguage, OnboardingLocation,
         OnboardingMigration, OnboardingPreferences, OnboardingSummary, OnboardingTerms,
         OnboardingWelcome,
     },
@@ -54,6 +54,8 @@ pub enum Route {
             OnboardingAccount {},
             #[route("/onboarding/preferences")]
             OnboardingPreferences {},
+            #[route("/onboarding/bundle-picker")]
+            OnboardingBundlePicker {},
             #[route("/onboarding/bundles")]
             OnboardingBundles {},
             #[route("/onboarding/summary")]
@@ -108,8 +110,8 @@ pub enum Route {
             #[layout(SettingsShell)]
                 #[route("/app/settings/appearance")]
                 SettingsAppearance {},
-                #[route("/app/settings/appearance/theme")]
-                SettingsThemeEditor {},
+                #[route("/app/settings/appearance/theme/:id")]
+                SettingsThemeEditor { id: String },
                 #[route("/app/settings/minecraft")]
                 SettingsMinecraft {},
                 #[route("/app/settings/accounts")]
@@ -149,6 +151,9 @@ impl Route {
             Route::OnboardingLanguage { .. } => t("oneclient.routes.onboarding_language"),
             Route::OnboardingAccount { .. } => t("oneclient.routes.onboarding_account"),
             Route::OnboardingPreferences { .. } => t("oneclient.routes.onboarding_preferences"),
+            Route::OnboardingBundlePicker { .. } => {
+                t("oneclient.routes.onboarding_bundle_picker")
+            }
             Route::OnboardingBundles { .. } => t("oneclient.routes.onboarding_bundles"),
             Route::OnboardingSummary { .. } => t("oneclient.routes.onboarding_summary"),
             Route::Home { .. } => t("oneclient.routes.home"),
@@ -189,3 +194,13 @@ impl Route {
 pub fn router() -> impl IntoElement {
     Router::<Route>::new(|| RouterConfig::default().with_initial_path(Route::Startup {}))
 }
+
+/// `RouterContext::current` and pushing a `Route` both read a component context, which global
+/// tasks don't have, so this only passes route strings
+pub fn push_from_global_task(router: &freya::router::RouterContext, route: &Route) {
+    let target = route.to_string();
+    if router.full_route_string() != target {
+        let _ = router.push(freya::router::NavigationTarget::<String>::Internal(target));
+    }
+}
+
