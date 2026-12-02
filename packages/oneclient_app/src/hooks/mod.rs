@@ -59,7 +59,7 @@ pub(crate) use queries::{take_bundles, turn_on_bundles};
 pub(crate) use queries::use_folder_watch;
 pub use queries::wardrobe;
 pub use queries::{
-    AddOfflineAccountKeys, AvailableBundlesQuery, BROWSE_PAGE_SIZE, BeginMicrosoftLoginMutation,
+    AddElyByAccountKeys, AddOfflineAccountKeys, AvailableBundlesQuery, BROWSE_PAGE_SIZE, BeginMicrosoftLoginMutation,
     CachedImageQuery, CancelMicrosoftLoginKeys, CancelMicrosoftLoginMutation, ClusterAction,
     ClusterBundles, ClusterLogsQuery, ClusterMutation, DisableWarningsQuery, DiscardLeftoversKeys,
     DiscardLeftoversMutation, FinishMicrosoftLoginMutation, GameVersion, JavaMajorsQuery,
@@ -85,7 +85,7 @@ pub use queries::{
     try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_screenshots,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
     try_storage_report, use_account, use_accounts, use_add_microsoft_account,
-    use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
+    use_add_ely_by_account, use_add_offline_account, ely_by_wants_code, use_available_bundles, use_begin_microsoft_login,
     use_bundle_overrides, use_bundle_updates, use_bundles_with_status, use_cached_image,
     use_cancel_microsoft_login, use_changelog, use_cluster, use_cluster_analytics,
     use_cluster_content, use_cluster_logs, use_cluster_mutation, use_cluster_profile,
@@ -99,6 +99,7 @@ pub use queries::{
     use_package_meta_batch, use_package_project, use_package_search, use_package_updates,
     use_package_versions_when, use_packs_folder_watch, use_player_profile, use_player_skin,
     use_custom_skin, delete_account_skin, save_account_skin, invalidate_skin_queries,
+    import_ely_by_skin, refresh_ely_by_account_skin,
     use_project_web_urls,
     use_provider_versions, use_refresh_account, use_refresh_all_accounts, use_remove_account,
     use_screenshot_action, use_screenshot_folder_watch, use_set_default_account, use_shadowed_mods,

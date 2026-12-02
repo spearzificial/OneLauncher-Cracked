@@ -164,9 +164,7 @@ pub async fn save_account_skin(
     let (w, h) = (img.width(), img.height());
 
     let normalized_img = if w == 64 && h == 32 {
-        let mut new_img = image::RgbaImage::new(64, 64);
-        image::imageops::overlay(&mut new_img, &img, 0, 0);
-        new_img
+        upgrade_legacy_skin(&img)
     } else if w == 64 && h == 64 {
         img
     } else {
@@ -203,6 +201,121 @@ pub async fn save_account_skin(
     invalidate_skin_queries(Some(uuid)).await;
 
     Ok(())
+}
+
+/// Turns a 64x32 skin into the 64x64 layout the way Minecraft does: the
+/// missing left arm and leg are mirrored copies of the right ones
+pub(crate) fn upgrade_legacy_skin(legacy: &image::RgbaImage) -> image::RgbaImage {
+    let mut skin = image::RgbaImage::new(64, 64);
+    image::imageops::overlay(&mut skin, legacy, 0, 0);
+
+    // (x, y, dx, dy, width, height) from Minecraft's processLegacySkin, all mirrored on x
+    const COPIES: [(u32, u32, i32, i32, u32, u32); 12] = [
+        (4, 16, 16, 32, 4, 4),
+        (8, 16, 16, 32, 4, 4),
+        (0, 20, 24, 32, 4, 12),
+        (4, 20, 16, 32, 4, 12),
+        (8, 20, 8, 32, 4, 12),
+        (12, 20, 16, 32, 4, 12),
+        (44, 16, -8, 32, 4, 4),
+        (48, 16, -8, 32, 4, 4),
+        (40, 20, 0, 32, 4, 12),
+        (44, 20, -8, 32, 4, 12),
+        (48, 20, -16, 32, 4, 12),
+        (52, 20, -8, 32, 4, 12),
+    ];
+    for (x, y, dx, dy, width, height) in COPIES {
+        for i in 0..width {
+            for j in 0..height {
+                let pixel = *legacy.get_pixel(x + i, y + j);
+                let to_x = (x as i32 + dx) as u32 + (width - 1 - i);
+                let to_y = (y as i32 + dy) as u32 + j;
+                skin.put_pixel(to_x, to_y, pixel);
+            }
+        }
+    }
+    skin
+}
+
+pub const ELY_BY_SKIN_SYSTEM: &str = "https://skinsystem.ely.by";
+
+/// Reads `/textures/{name}` from the Ely.by skin system: the skin URL and
+/// whether it uses the slim model
+pub(crate) fn parse_ely_by_textures(body: &str) -> Option<(String, bool)> {
+    let textures: serde_json::Value = serde_json::from_str(body).ok()?;
+    let skin = textures.get("SKIN")?;
+    let url = skin.get("url")?.as_str()?.to_string();
+    let slim = skin
+        .pointer("/metadata/model")
+        .and_then(serde_json::Value::as_str)
+        == Some("slim");
+    Some((url, slim))
+}
+
+/// `None` when Ely.by has no skin for that name
+pub async fn fetch_ely_by_skin(username: &str) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let username = username.trim().to_string();
+    if username.is_empty() {
+        return Ok(None);
+    }
+    let http = crate::launcher::state()
+        .map_err(|e| e.to_string())?
+        .services
+        .requester
+        .http()
+        .clone();
+    crate::launcher::off_ui(async move {
+        let response = http
+            .get(format!("{ELY_BY_SKIN_SYSTEM}/textures/{username}"))
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach Ely.by: {e}"))?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT
+            || response.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(None);
+        }
+        let body = response
+            .error_for_status()
+            .map_err(|e| format!("Ely.by skin lookup failed: {e}"))?
+            .text()
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some((url, slim)) = parse_ely_by_textures(&body) else {
+            return Ok(None);
+        };
+        let png = http
+            .get(&url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("Could not download the Ely.by skin: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some((png.to_vec(), slim)))
+    })
+    .await
+}
+
+/// Copies an Ely.by player's skin onto a launcher account
+pub async fn import_ely_by_skin(
+    uuid: &str,
+    account_username: &str,
+    ely_username: &str,
+) -> Result<(), String> {
+    match fetch_ely_by_skin(ely_username).await? {
+        Some((png, slim)) => save_account_skin(uuid, Some(account_username), &png, slim).await,
+        None => Err(format!("Ely.by has no skin for \"{}\".", ely_username.trim())),
+    }
+}
+
+/// Keeps the launcher's copy of an Ely.by account's own skin current
+pub async fn refresh_ely_by_account_skin(uuid: &str, username: &str) -> Result<(), String> {
+    match fetch_ely_by_skin(username).await? {
+        Some((png, slim)) => save_account_skin(uuid, Some(username), &png, slim).await,
+        None => delete_account_skin(uuid, Some(username)).await,
+    }
 }
 
 pub async fn delete_account_skin(uuid: &str, username: Option<&str>) -> Result<(), String> {
@@ -277,5 +390,64 @@ mod default_skin_tests {
                 "default skin must not be reallocated per call (slim={slim})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod skin_import_tests {
+    use super::{parse_ely_by_textures, upgrade_legacy_skin};
+
+    fn legacy_skin() -> image::RgbaImage {
+        let mut img = image::RgbaImage::new(64, 32);
+        // Right leg front face lives at (4,20)-(8,32); right arm front at (44,20)-(48,32)
+        for (x, y) in (4..8).flat_map(|x| (20..32).map(move |y| (x, y))) {
+            img.put_pixel(x, y, image::Rgba([x as u8 * 10, 200, 0, 255]));
+        }
+        for (x, y) in (44..48).flat_map(|x| (20..32).map(move |y| (x, y))) {
+            img.put_pixel(x, y, image::Rgba([0, x as u8, 200, 255]));
+        }
+        img
+    }
+
+    // A 64x32 skin has no left arm or leg; Minecraft mirrors the right ones.
+    // Pasting it into the top half alone left those limbs invisible in game.
+    #[test]
+    fn legacy_skins_get_mirrored_left_limbs() {
+        let upgraded = upgrade_legacy_skin(&legacy_skin());
+
+        assert_eq!(upgraded.dimensions(), (64, 64));
+        // Left leg front (20..24, 52..64) mirrors right leg front (4..8, 20..32)
+        for i in 0..4 {
+            for j in 0..12 {
+                assert_eq!(
+                    upgraded.get_pixel(20 + i, 52 + j),
+                    legacy_skin().get_pixel(4 + (3 - i), 20 + j),
+                    "left leg pixel ({i},{j})"
+                );
+                assert_eq!(
+                    upgraded.get_pixel(36 + i, 52 + j),
+                    legacy_skin().get_pixel(44 + (3 - i), 20 + j),
+                    "left arm pixel ({i},{j})"
+                );
+            }
+        }
+        // The top half is kept as is
+        assert_eq!(upgraded.get_pixel(5, 25), legacy_skin().get_pixel(5, 25));
+    }
+
+    #[test]
+    fn ely_by_textures_give_the_skin_url_and_model() {
+        assert_eq!(
+            parse_ely_by_textures(r#"{"SKIN":{"url":"http://ely.by/storage/skins/a.png"}}"#),
+            Some(("http://ely.by/storage/skins/a.png".to_string(), false))
+        );
+        assert_eq!(
+            parse_ely_by_textures(
+                r#"{"SKIN":{"url":"http://ely.by/s.png","metadata":{"model":"slim"}},"CAPE":{"url":"x"}}"#
+            ),
+            Some(("http://ely.by/s.png".to_string(), true))
+        );
+        assert_eq!(parse_ely_by_textures(r#"{"CAPE":{"url":"x"}}"#), None);
+        assert_eq!(parse_ely_by_textures(""), None);
     }
 }

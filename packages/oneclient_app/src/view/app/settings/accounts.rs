@@ -8,8 +8,8 @@ use uuid::Uuid;
 use super::{section_header, settings_page};
 use crate::Route;
 use crate::components::{
-    Avatar, Button, Icon, IconType, MicrosoftLogin, OverlayPopup, PlayerModel, TextInput,
-    use_microsoft_login,
+    Avatar, Button, ElyByLoginDialog, Icon, IconType, MicrosoftLogin, OfflineSkinEditor,
+    OverlayPopup, PlayerModel, TextInput, use_microsoft_login,
 };
 use crate::hooks::{
     AddOfflineAccountKeys, RefreshAccountKeys, RemoveAccountKeys, SetDefaultAccountKeys,
@@ -44,6 +44,9 @@ impl Component for SettingsAccounts {
 
         let mut username = use_state(String::new);
         let mut show_offline = use_state(|| false);
+        // Some(login) while the Ely.by dialog is open, prefilled when signing back in
+        let mut ely_by_login = use_state(|| None::<Option<String>>);
+        let mut skin_editor = use_state(|| None::<(Uuid, String)>);
         let mut closing_offline = use_state(|| false);
 
         use_side_effect(move || {
@@ -96,6 +99,10 @@ impl Component for SettingsAccounts {
                     remove,
                     refresh,
                     sign_in: msa.clone(),
+                    on_change_skin: EventHandler::new(move |target| skin_editor.set(Some(target))),
+                    on_ely_by_sign_in: EventHandler::new(move |login| {
+                        ely_by_login.set(Some(Some(login)));
+                    }),
                 }
                 .into_element()
             })
@@ -114,6 +121,7 @@ impl Component for SettingsAccounts {
                     let msa = msa.clone();
                     move |_| msa.start()
                 },
+                move |_| ely_by_login.set(Some(None)),
             ))
             .child(section_header(t(
                 "oneclient.settings.accounts.section.your_accounts",
@@ -129,8 +137,40 @@ impl Component for SettingsAccounts {
                 )
             }))
             .maybe_child(msa.popup())
+            .maybe_child(ely_by_login.read().clone().map(|login| {
+                ElyByLoginDialog {
+                    login,
+                    on_close: EventHandler::new(move |()| ely_by_login.set(None)),
+                }
+                .into_element()
+            }))
+            .maybe_child(skin_editor.read().clone().map(|(id, name)| {
+                skin_editor_popup(id, name, skin_editor)
+            }))
             .into_element()
     }
+}
+
+fn skin_editor_popup(id: Uuid, username: String, mut open: State<Option<(Uuid, String)>>) -> Element {
+    OverlayPopup::new()
+        .on_close(move |()| open.set(None))
+        .child(
+            rect()
+                .width(Size::window_percent(100.))
+                .height(Size::window_percent(100.))
+                .center()
+                .child(
+                    rect()
+                        .width(Size::px(640.))
+                        .max_width(Size::window_percent(92.))
+                        .child(OfflineSkinEditor {
+                            id,
+                            username,
+                            on_close: Some(EventHandler::new(move |()| open.set(None))),
+                        }),
+                ),
+        )
+        .into_element()
 }
 
 fn hero(
@@ -139,6 +179,7 @@ fn hero(
     error: Option<String>,
     on_open_offline: impl FnMut(Event<PressEventData>) + 'static,
     on_add_microsoft: impl FnMut(Event<PressEventData>) + 'static,
+    on_open_ely_by: impl FnMut(Event<PressEventData>) + 'static,
 ) -> impl IntoElement {
     let (name, subtitle) = match &account {
         Some(account) if account.needs_sign_in() => (
@@ -224,6 +265,13 @@ fn hero(
                                         .on_press(on_open_offline)
                                         .child(Icon::new(IconType::Plus).size(16.))
                                         .text(t("oneclient.settings.accounts.add_offline")),
+                                )
+                                .child(
+                                    Button::new()
+                                        .secondary()
+                                        .on_press(on_open_ely_by)
+                                        .child(Icon::new(IconType::Key01).size(16.))
+                                        .text(t("oneclient.settings.accounts.add_ely_by")),
                                 ),
                         )
                         .map(error, |el, msg| {
@@ -414,6 +462,8 @@ struct AccountRow {
     remove: crate::hooks::UseRemoveAccount,
     refresh: crate::hooks::UseRefreshAccount,
     sign_in: MicrosoftLogin,
+    on_change_skin: EventHandler<(Uuid, String)>,
+    on_ely_by_sign_in: EventHandler<String>,
 }
 
 impl PartialEq for AccountRow {
@@ -441,7 +491,12 @@ impl Component for AccountRow {
         let refresh = self.refresh;
 
         let is_microsoft = self.kind == AccountKind::Microsoft;
-        let signed_out = is_microsoft && self.signed_out;
+        let is_ely_by = self.kind == AccountKind::ElyBy;
+        let is_offline = self.kind == AccountKind::Offline;
+        let signed_out = (is_microsoft || is_ely_by) && self.signed_out;
+        let change_skin = self.on_change_skin.clone();
+        let ely_by_sign_in = self.on_ely_by_sign_in.clone();
+        let username = self.username.clone();
         // A signed-out entry has no token left to call expired
         let expired = is_microsoft && !signed_out && self.expires <= Utc::now();
         let identity_opacity = if signed_out { SIGNED_OUT_OPACITY } else { 1. };
@@ -545,14 +600,19 @@ impl Component for AccountRow {
                     ),
             )
             .maybe_child(signed_out.then(|| {
-                let pending = sign_in.pending;
+                let pending = is_microsoft && sign_in.pending;
+                let login = username.clone();
                 Button::new()
                     .secondary()
                     .enabled(!pending)
                     .tooltip(t("oneclient.settings.accounts.sign_in_again"))
                     .on_press(move |e: Event<PressEventData>| {
                         e.stop_propagation();
-                        sign_in.start();
+                        if is_ely_by {
+                            ely_by_sign_in.call(login.clone());
+                        } else {
+                            sign_in.start();
+                        }
                     })
                     .child(Icon::new(IconType::Globe01).size(16.))
                     .text(if pending {
@@ -591,6 +651,23 @@ impl Component for AccountRow {
                     )
                     .into_element()
             }))
+            .maybe_child(is_offline.then(|| {
+                let name = username.clone();
+                Button::new()
+                    .ghost()
+                    .icon()
+                    .tooltip(t("oneclient.settings.accounts.change_skin"))
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        change_skin.call((id, name.clone()));
+                    })
+                    .child(
+                        Icon::new(IconType::Brush01)
+                            .size(18.)
+                            .color(colors::fg_secondary()),
+                    )
+                    .into_element()
+            }))
             .child(
                 Button::new()
                     .ghost()
@@ -626,6 +703,7 @@ fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Microsoft => "Microsoft",
         AccountKind::Offline => t("oneclient.settings.accounts.kind.offline"),
+        AccountKind::ElyBy => "Ely.by",
     }
 }
 
@@ -728,6 +806,37 @@ mod tests {
     use super::*;
 
     static OPENED: AtomicUsize = AtomicUsize::new(0);
+    static ELY_BY_OPENED: AtomicUsize = AtomicUsize::new(0);
+
+    fn hero_for_ely_by() -> impl IntoElement {
+        hero(None, false, None, |_| {}, |_| {}, |_| {
+            ELY_BY_OPENED.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn add_ely_by_opens_its_sign_in() {
+        ELY_BY_OPENED.store(0, Ordering::SeqCst);
+        let mut test = launch_test(hero_for_ely_by);
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+
+        let label = test
+            .find(|node, element| {
+                Label::try_downcast(element)
+                    .filter(|label| label.text.as_ref() == "Add Ely.by")
+                    .map(|_| node.layout().area)
+            })
+            .expect("the Add Ely.by button should be mounted");
+
+        test.click_cursor((
+            f64::from(label.min_x() + label.width() / 2.),
+            f64::from(label.min_y() + label.height() / 2.),
+        ));
+
+        assert_eq!(ELY_BY_OPENED.load(Ordering::SeqCst), 1);
+    }
 
     fn hero_without_microsoft() -> impl IntoElement {
         hero(
@@ -737,6 +846,7 @@ mod tests {
             |_| {
                 OPENED.fetch_add(1, Ordering::SeqCst);
             },
+            |_| {},
             |_| {},
         )
     }

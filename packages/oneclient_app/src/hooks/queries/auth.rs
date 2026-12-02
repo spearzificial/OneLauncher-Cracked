@@ -272,6 +272,62 @@ impl MutationCapability for AddOfflineAccountMutation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AddElyByAccountMutation;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AddElyByAccountKeys {
+    pub login: String,
+    pub password: String,
+    /// The authenticator code, once Ely.by has asked for one
+    pub totp: Option<String>,
+}
+
+impl std::fmt::Debug for AddElyByAccountKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddElyByAccountKeys")
+            .field("login", &self.login)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MutationCapability for AddElyByAccountMutation {
+    type Ok = MinecraftAccount;
+    type Err = LauncherError;
+    type Keys = AddElyByAccountKeys;
+
+    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        let auth = crate::launcher::state()?.auth.clone();
+        let keys = keys.clone();
+        Ok(crate::launcher::off_ui(async move {
+            auth.add_ely_by_account(keys.login, keys.password, keys.totp).await
+        })
+        .await?)
+    }
+
+    async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
+        if let Ok(account) = result {
+            invalidate_auth_queries(Some(account.id)).await;
+            let uuid = account.id.to_string();
+            if let Err(err) = super::refresh_ely_by_account_skin(&uuid, &account.username).await {
+                tracing::warn!("could not fetch the Ely.by skin: {err}");
+            }
+        }
+    }
+}
+
+/// Ely.by asks for the authenticator code with a dedicated error
+pub fn ely_by_wants_code(err: &LauncherError) -> bool {
+    matches!(
+        err,
+        LauncherError::AuthError(oneclient_auth::AuthError::ElyByTwoFactorRequired)
+    )
+}
+
+pub fn use_add_ely_by_account() -> UseMutation<AddElyByAccountMutation> {
+    use_mutation(Mutation::new(AddElyByAccountMutation))
+}
+
 async fn leave_party_before_sign_out(auth: std::sync::Arc<oneclient_auth::AuthService>, id: Uuid) {
     let left = crate::launcher::off_ui(async move {
         tokio::time::timeout(SIGN_OUT_LEAVE_LIMIT, async {

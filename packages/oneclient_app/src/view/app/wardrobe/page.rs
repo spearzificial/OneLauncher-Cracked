@@ -951,6 +951,24 @@ impl Component for Wardrobe {
                 account: account.id,
             }
             .into_element(),
+            Some(account) if account.is_offline() => rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .center()
+                .padding(Gaps::new_all(24.))
+                .child(
+                    rect().width(Size::px(640.)).max_width(Size::percent(100.)).child(
+                        crate::components::OfflineSkinEditor {
+                            id: account.id,
+                            username: account.username.clone(),
+                            on_close: None,
+                        },
+                    ),
+                )
+                .into_element(),
+            Some(account) if account.is_ely_by() => {
+                centered_note(t("oneclient.wardrobe.account.ely_by"))
+            }
             Some(_) => centered_note(t("oneclient.wardrobe.account.not_microsoft")),
             None if query_is_loading(&current) => {
                 centered_spinner(t("oneclient.wardrobe.account.loading"))

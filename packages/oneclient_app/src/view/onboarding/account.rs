@@ -2,7 +2,9 @@ use freya::prelude::*;
 use freya::query::MutationStateData;
 use oneclient_auth::MinecraftAccount;
 
-use crate::components::{Avatar, Button, Icon, IconType, TextInput, use_microsoft_login};
+use crate::components::{
+    Avatar, Button, ElyByLoginDialog, Icon, IconType, TextInput, use_microsoft_login,
+};
 use crate::hooks::{
     AddOfflineAccountKeys, try_default_account, use_add_offline_account, use_current_account,
 };
@@ -22,6 +24,7 @@ impl Component for OnboardingAccount {
         let msa = use_microsoft_login();
         let add_offline = use_add_offline_account();
         let username = use_state(String::new);
+        let mut show_ely_by = use_state(|| false);
 
         let offline_error = match &*add_offline.read().state() {
             MutationStateData::Settled { res: Err(err), .. } => Some(err.to_string()),
@@ -47,9 +50,12 @@ impl Component for OnboardingAccount {
                         .vertical()
                         .width(Size::fill())
                         .spacing(24.)
-                        .child(sign_in_card(msa.pending, msa.error.clone(), move |_| {
-                            start.start()
-                        }))
+                        .child(sign_in_card(
+                            msa.pending,
+                            msa.error.clone(),
+                            move |_| start.start(),
+                            move |_| show_ely_by.set(true),
+                        ))
                         .child(offline_card(username, offline_error, move |_| {
                             add_offline.mutate(AddOfflineAccountKeys {
                                 username: username.read().trim().to_string(),
@@ -75,6 +81,13 @@ impl Component for OnboardingAccount {
             .height(Size::fill())
             .child(page)
             .maybe_child(msa.popup())
+            .maybe_child(show_ely_by.read().then(|| {
+                ElyByLoginDialog {
+                    login: None,
+                    on_close: EventHandler::new(move |()| show_ely_by.set(false)),
+                }
+                .into_element()
+            }))
     }
 }
 
@@ -119,23 +132,38 @@ fn sign_in_card(
     pending: bool,
     error: Option<String>,
     on_add: impl FnMut(Event<PressEventData>) + 'static,
+    on_ely_by: impl FnMut(Event<PressEventData>) + 'static,
 ) -> impl IntoElement {
     rect()
         .vertical()
         .spacing(12.)
         .cross_align(Alignment::Start)
         .child(
-            Button::new()
-                .primary()
-                .large()
-                .enabled(!pending)
-                .on_press(on_add)
-                .child(Icon::new(IconType::Globe01).size(16.))
-                .text(if pending {
-                    t("oneclient.onboarding.account.signing_in")
-                } else {
-                    t("oneclient.onboarding.account.add")
-                }),
+            rect()
+                .horizontal()
+                .content(Content::wrap_spacing(8.))
+                .spacing(8.)
+                .child(
+                    Button::new()
+                        .primary()
+                        .large()
+                        .enabled(!pending)
+                        .on_press(on_add)
+                        .child(Icon::new(IconType::Globe01).size(16.))
+                        .text(if pending {
+                            t("oneclient.onboarding.account.signing_in")
+                        } else {
+                            t("oneclient.onboarding.account.add")
+                        }),
+                )
+                .child(
+                    Button::new()
+                        .secondary()
+                        .large()
+                        .on_press(on_ely_by)
+                        .child(Icon::new(IconType::Key01).size(16.))
+                        .text(t("oneclient.onboarding.account.ely_by")),
+                ),
         )
         .maybe_child(error.map(|message| {
             rect()
