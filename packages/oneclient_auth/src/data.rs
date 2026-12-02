@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub enum AccountKind {
     Microsoft,
     Offline,
+    ElyBy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,8 +38,12 @@ impl MinecraftAccount {
         self.kind == AccountKind::Offline
     }
 
+    pub fn is_ely_by(&self) -> bool {
+        self.kind == AccountKind::ElyBy
+    }
+
     pub fn needs_sign_in(&self) -> bool {
-        self.is_microsoft() && self.signed_out
+        (self.is_microsoft() || self.is_ely_by()) && self.signed_out
     }
 
     pub fn is_expired(&self) -> bool {

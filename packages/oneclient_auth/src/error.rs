@@ -144,4 +144,16 @@ pub enum AuthError {
 
     #[error("account already exists for username {username:?}")]
     DuplicateUsername { username: String },
+
+    #[error("This Ely.by account uses two-factor authentication. Enter the code from your authenticator app.")]
+    ElyByTwoFactorRequired,
+
+    #[error("Ely.by did not accept that login and password.")]
+    ElyByInvalidCredentials,
+
+    #[error("Your Ely.by sign-in for {username} has expired. Sign in to it again in Settings > Accounts.")]
+    ElyBySessionExpired { username: String },
+
+    #[error("Ely.by sign-in failed: {0}")]
+    ElyBy(String),
 }

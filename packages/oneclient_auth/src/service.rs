@@ -35,6 +35,7 @@ pub struct AuthService {
     refresh_guards: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     net: RequestClient,
     events: EventBus,
+    ely_auth_server: String,
 }
 
 impl AuthService {
@@ -56,6 +57,71 @@ impl AuthService {
             refresh_guards: StdMutex::new(HashMap::new()),
             net,
             events,
+            ely_auth_server: crate::ely::ELY_AUTH_SERVER.to_string(),
+        }
+    }
+
+    /// Points Ely.by sign-ins at another Yggdrasil server, for tests
+    #[must_use]
+    pub fn with_ely_auth_server(mut self, base: &str) -> Self {
+        self.ely_auth_server = base.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// `totp` is the authenticator code, needed after `ElyByTwoFactorRequired`
+    pub async fn add_ely_by_account(
+        &self,
+        login: String,
+        password: String,
+        totp: Option<String>,
+    ) -> AuthResult<MinecraftAccount> {
+        let client_token = Uuid::new_v4().simple().to_string();
+        let account = crate::ely::authenticate(
+            self.net.http(),
+            &self.ely_auth_server,
+            &login,
+            &password,
+            totp.as_deref(),
+            &client_token,
+        )
+        .await?;
+        tracing::info!(username = %account.username, "signed in with Ely.by");
+        self.store.lock().await.commit_account(account).await
+    }
+
+    async fn renew_ely_by_token(&self, id: Uuid, force: bool) -> AuthResult<MinecraftAccount> {
+        let guard = self.refresh_guard(id);
+        let _serialised = guard.lock().await;
+
+        let existing = self.account_snapshot(id).await?;
+        if existing.needs_sign_in() {
+            return Err(AuthError::ElyBySessionExpired {
+                username: existing.username,
+            });
+        }
+        if !force && !existing.is_expired() {
+            return Ok(existing);
+        }
+
+        tracing::info!(username = %existing.username, "renewing Ely.by access token");
+        match crate::ely::refresh(self.net.http(), &self.ely_auth_server, &existing).await {
+            Ok(refreshed) => {
+                self.store
+                    .lock()
+                    .await
+                    .commit_refreshed_account(refreshed.clone())
+                    .await?;
+                Ok(refreshed)
+            }
+            Err(err @ AuthError::ElyBySessionExpired { .. }) => {
+                tracing::warn!(username = %existing.username, "Ely.by rejected the token, marking account signed out");
+                self.store.lock().await.mark_signed_out(id).await?;
+                Err(err)
+            }
+            Err(err) => {
+                tracing::warn!("keeping existing Ely.by token after failed renewal: {err}");
+                Ok(existing)
+            }
         }
     }
 
@@ -266,6 +332,9 @@ impl AuthService {
     #[tracing::instrument(level = "debug", skip(self), fields(%id))]
     async fn renew_token(&self, id: Uuid, force: bool) -> AuthResult<MinecraftAccount> {
         let existing = self.account_snapshot(id).await?;
+        if existing.is_ely_by() {
+            return self.renew_ely_by_token(id, force).await;
+        }
         if existing.needs_sign_in() && existing.refresh_token.is_empty() {
             return Err(AuthError::SessionExpired {
                 username: existing.username,
@@ -379,7 +448,9 @@ impl AuthService {
             // A signed-out account still plays under its saved name and uuid
             // with an empty token like an offline account singleplayer works
             // and the UI keeps asking for a sign-in
-            Err(AuthError::SessionExpired { username }) => {
+            Err(
+                AuthError::SessionExpired { username } | AuthError::ElyBySessionExpired { username },
+            ) => {
                 tracing::info!(%username, "launching signed-out account without a token");
                 self.account_snapshot(id).await?
             }

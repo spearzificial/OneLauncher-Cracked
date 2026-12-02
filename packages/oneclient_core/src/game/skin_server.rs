@@ -75,56 +75,59 @@ pub fn register_launch_account(uuid: &str, username: &str) {
 
 /// Ensures the authlib-injector jar is extracted to disk from embedded bytes.
 /// Operates 100% offline with zero network dependencies.
-pub async fn prepare_authlib_injector() -> Result<PathBuf, String> {
-    let jar_path = authlib_injector_path().map_err(|e| e.to_string())?;
-
-    let is_valid = if let Ok(meta) = tokio::fs::metadata(&jar_path).await {
-        meta.len() > 100_000
-    } else {
-        false
-    };
-
-    if !is_valid {
-        if let Some(parent) = jar_path.parent() {
-            polyio::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        polyio::write(&jar_path, AUTHLIB_INJECTOR_BYTES)
+/// Writes a bundled file unless the copy on disk already matches it byte for byte.
+/// Checking only that a file existed kept an outdated jar from an older release
+/// in place after every update.
+async fn ensure_embedded_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if tokio::fs::read(path).await.is_ok_and(|on_disk| on_disk == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        polyio::create_dir_all(parent)
             .await
             .map_err(|e| e.to_string())?;
-        tracing::info!(path = %jar_path.display(), "extracted embedded authlib-injector jar");
     }
+    polyio::write(path, bytes).await.map_err(|e| e.to_string())?;
+    tracing::info!(path = %path.display(), "extracted bundled jar");
+    Ok(())
+}
 
+pub async fn prepare_authlib_injector() -> Result<PathBuf, String> {
+    let jar_path = authlib_injector_path().map_err(|e| e.to_string())?;
+    ensure_embedded_file(&jar_path, AUTHLIB_INJECTOR_BYTES).await?;
     Ok(jar_path)
 }
 
-/// Ensures the offline skins Fabric mod is extracted to disk from embedded bytes.
 pub async fn prepare_offline_skins_mod() -> Result<PathBuf, String> {
-    let metadata = oneclient_common::paths::data_dir()
+    let mod_path = oneclient_common::paths::data_dir()
         .map_err(|e| e.to_string())?
-        .join("metadata");
-    let mod_path = metadata.join("offlineskins-fabric.jar");
-
-    let is_valid = if let Ok(meta) = tokio::fs::metadata(&mod_path).await {
-        meta.len() > 100_000
-    } else {
-        false
-    };
-
-    if !is_valid {
-        if let Some(parent) = mod_path.parent() {
-            polyio::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        polyio::write(&mod_path, OFFLINE_SKINS_MOD_BYTES)
-            .await
-            .map_err(|e| e.to_string())?;
-        tracing::info!(path = %mod_path.display(), "extracted embedded offlineskins mod jar");
-    }
-
+        .join("metadata")
+        .join("offlineskins-fabric.jar");
+    ensure_embedded_file(&mod_path, OFFLINE_SKINS_MOD_BYTES).await?;
     Ok(mod_path)
+}
+
+/// The Yggdrasil server authlib-injector should point the game at. Offline
+/// accounts use the local skin server; Ely.by accounts use Ely.by's own
+/// servers, so they keep their Ely.by skin and can join Ely.by servers.
+#[must_use]
+pub fn injector_target(kind: oneclient_auth::AccountKind, skin_server_port: Option<u16>) -> Option<String> {
+    match kind {
+        oneclient_auth::AccountKind::Offline => {
+            skin_server_port.map(|port| format!("http://127.0.0.1:{port}"))
+        }
+        oneclient_auth::AccountKind::ElyBy => Some("ely.by".to_string()),
+        oneclient_auth::AccountKind::Microsoft => None,
+    }
+}
+
+#[must_use]
+pub fn injector_jvm_args(injector_jar: &Path, target: &str) -> Vec<String> {
+    vec![
+        format!("-javaagent:{}={target}", injector_jar.display()),
+        "-Dauthlibinjector.noShowServerName=true".to_string(),
+        "-Dauthlibinjector.noLogFile=true".to_string(),
+    ]
 }
 
 /// Starts the local skin server on a random local port if not already started.
@@ -730,6 +733,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_account_kind_gets_the_right_auth_server() {
+        use oneclient_auth::AccountKind;
+        assert_eq!(
+            injector_target(AccountKind::Offline, Some(4242)).as_deref(),
+            Some("http://127.0.0.1:4242")
+        );
+        // No skin server means no point attaching the agent for an offline account
+        assert_eq!(injector_target(AccountKind::Offline, None), None);
+        assert_eq!(injector_target(AccountKind::ElyBy, None).as_deref(), Some("ely.by"));
+        assert_eq!(injector_target(AccountKind::ElyBy, Some(4242)).as_deref(), Some("ely.by"));
+        assert_eq!(injector_target(AccountKind::Microsoft, Some(4242)), None);
+    }
+
+    #[test]
+    fn injector_jvm_args_attach_the_agent_quietly() {
+        let args = injector_jvm_args(Path::new("/data/metadata/authlib-injector.jar"), "ely.by");
+        assert_eq!(
+            args,
+            vec![
+                "-javaagent:/data/metadata/authlib-injector.jar=ely.by".to_string(),
+                "-Dauthlibinjector.noShowServerName=true".to_string(),
+                "-Dauthlibinjector.noLogFile=true".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn test_uuid_conversion() {
         let dashed = "c4436573-0477-3e11-97b7-6f7ef57f354f";
         let undashed = "c443657304773e1197b76f7ef57f354f";
@@ -749,8 +779,80 @@ mod tests {
         assert!(accounts.contains_key("oiupoyt"));
     }
 
+    fn isolate_launcher_dir() {
+        oneclient_common::paths::set_launcher_dir(
+            std::env::temp_dir().join(format!("oneclient-core-skin-test-{}", uuid::Uuid::new_v4())),
+        );
+    }
+
+    async fn read_zip_entry(zip: &[u8], name: &str) -> Vec<u8> {
+        polyio::read_zip_bytes_entry(zip.to_vec(), |entry| (entry == name).then_some(()))
+            .await
+            .expect("embedded jar should be a valid zip")
+            .unwrap_or_else(|| panic!("{name} missing from embedded jar"))
+            .1
+    }
+
+    // Minecraft 26.x ships Java 25 class files (major version 69). authlib-injector
+    // 1.2.5 bundles an ASM that rejects them, so it could not redirect the game to
+    // the local skin server and offline players got a default skin
+    #[tokio::test]
+    async fn embedded_injector_handles_java_25_classes() {
+        let manifest = read_zip_entry(AUTHLIB_INJECTOR_BYTES, "META-INF/MANIFEST.MF").await;
+        let manifest = String::from_utf8_lossy(&manifest);
+        let version = manifest
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Implementation-Version: "))
+            .expect("manifest should carry a version");
+        let parts: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
+        assert!(
+            parts.as_slice() >= [1, 2, 8].as_slice(),
+            "authlib-injector {version} cannot transform Java 25 classes"
+        );
+
+        let opcodes = read_zip_entry(
+            AUTHLIB_INJECTOR_BYTES,
+            "moe/yushi/authlibinjector/internal/org/objectweb/asm/Opcodes.class",
+        )
+        .await;
+        assert!(
+            opcodes.windows(3).any(|w| w == b"V25"),
+            "the bundled ASM does not know class file version V25"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_extracted_jar_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("oneclient-embedded-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("metadata").join("authlib-injector.jar");
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        // An older release left a different, full-size jar behind
+        tokio::fs::write(&path, vec![7u8; 200_000]).await.unwrap();
+
+        ensure_embedded_file(&path, AUTHLIB_INJECTOR_BYTES).await.unwrap();
+
+        let on_disk = tokio::fs::read(&path).await.unwrap();
+        assert!(
+            on_disk == AUTHLIB_INJECTOR_BYTES,
+            "the outdated jar on disk was kept instead of the bundled one"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn missing_embedded_jar_is_written() {
+        let dir = std::env::temp_dir().join(format!("oneclient-embedded-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("metadata").join("offlineskins-fabric.jar");
+
+        ensure_embedded_file(&path, OFFLINE_SKINS_MOD_BYTES).await.unwrap();
+
+        assert!(tokio::fs::read(&path).await.unwrap() == OFFLINE_SKINS_MOD_BYTES);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[tokio::test]
     async fn test_prepare_authlib_injector() {
+        isolate_launcher_dir();
         let res = prepare_authlib_injector().await;
         assert!(res.is_ok());
         let jar_path = res.unwrap();

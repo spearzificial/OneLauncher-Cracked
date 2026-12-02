@@ -534,18 +534,20 @@ async fn start(
             crate::game::skin_server::sync_offline_skins(parent, &account_uuid_str, &account.username).await;
         }
 
-        if let Ok(port) = crate::game::skin_server::ensure_skin_server().await
-            && let Ok(injector_jar) = crate::game::skin_server::prepare_authlib_injector().await
-        {
-            offline_skin_port = Some(port);
-            let agent_arg = format!(
-                "-javaagent:{}=http://127.0.0.1:{port}",
-                injector_jar.display()
-            );
-            tracing::info!(%agent_arg, "attaching authlib-injector for proper offline skin support");
-            jvm_args.push(agent_arg);
-            jvm_args.push("-Dauthlibinjector.noShowServerName=true".to_string());
-            jvm_args.push("-Dauthlibinjector.noLogFile=true".to_string());
+        offline_skin_port = crate::game::skin_server::ensure_skin_server().await.ok();
+    }
+
+    if let Some(target) = crate::game::skin_server::injector_target(account.kind, offline_skin_port) {
+        match crate::game::skin_server::prepare_authlib_injector().await {
+            Ok(injector_jar) => {
+                let agent_args = crate::game::skin_server::injector_jvm_args(&injector_jar, &target);
+                tracing::info!(%target, "attaching authlib-injector");
+                jvm_args.extend(agent_args);
+            }
+            Err(err) => {
+                tracing::warn!(%target, "could not prepare authlib-injector, skins will not load: {err}");
+                offline_skin_port = None;
+            }
         }
     }
 
