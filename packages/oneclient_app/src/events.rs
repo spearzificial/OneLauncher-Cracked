@@ -620,6 +620,17 @@ pub async fn start_launcher(
     }
 
     crate::hooks::invalidate_profile_queries().await;
+
+    // Ely.by skins are changed on ely.by, so keep the launcher's copy current
+    let auth = std::sync::Arc::clone(&state.auth);
+    spawn_global(async move {
+        for account in auth.list_accounts().await.into_iter().filter(|a| a.is_ely_by()) {
+            let uuid = account.id.to_string();
+            if let Err(err) = crate::hooks::refresh_ely_by_account_skin(&uuid, &account.username).await {
+                tracing::warn!(username = %account.username, "could not refresh the Ely.by skin: {err}");
+            }
+        }
+    });
     crate::updater::spawn_update_check(auto_update, state.services.events.clone());
     Ok(())
 }

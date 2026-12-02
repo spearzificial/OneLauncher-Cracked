@@ -263,7 +263,7 @@ async fn handle_connection(mut stream: TcpStream, port: u16) -> Result<(), std::
         .or_else(|| path.strip_prefix("/texture/"));
 
     if let Some(texture_raw) = texture_opt {
-        let texture_id = texture_raw.trim_matches('/').trim_end_matches(".png");
+        let texture_id = texture_owner(texture_raw.trim_matches('/').trim_end_matches(".png"));
         if let Some(png_bytes) = load_skin_png(texture_id).await {
             let body_to_send = if method == "HEAD" { &[][..] } else { &png_bytes[..] };
             return send_response(stream, "200 OK", "image/png", body_to_send).await;
@@ -417,13 +417,36 @@ async fn read_skin_metadata(uuid_or_name: &str) -> bool {
     false
 }
 
+/// Minecraft caches skins by texture URL, so the URL carries a hash of the
+/// skin's bytes: a changed skin gets a new URL and is downloaded again
+async fn skin_texture_url(uuid_input: &str, port: u16) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let png = load_skin_png(uuid_input).await?;
+    let digest = Sha256::digest(&png);
+    let version: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let undashed = to_undashed_uuid(uuid_input);
+    Some(format!("http://127.0.0.1:{port}/textures/{undashed}-{version}.png"))
+}
+
+/// `<undashed>-<version>` from [`skin_texture_url`], or a bare id from older launches
+fn texture_owner(texture_id: &str) -> &str {
+    match texture_id.rsplit_once('-') {
+        Some((owner, version))
+            if version.len() == 16 && version.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            owner
+        }
+        _ => texture_id,
+    }
+}
+
 async fn build_profile_response(uuid_input: &str, port: u16) -> Option<String> {
     let undashed = to_undashed_uuid(uuid_input);
 
     let _skin_path = find_skin_path(uuid_input).await?;
     let is_slim = read_skin_metadata(uuid_input).await;
     let username = resolve_username(uuid_input).await;
-    let skin_url = format!("http://127.0.0.1:{port}/textures/{undashed}.png");
+    let skin_url = skin_texture_url(uuid_input, port).await?;
 
     let model_json = if is_slim {
         r#","metadata":{"model":"slim"}"#
@@ -487,7 +510,7 @@ pub async fn build_user_properties(uuid_input: &str, port: u16) -> Option<String
     let _skin_path = find_skin_path(uuid_input).await?;
     let is_slim = read_skin_metadata(uuid_input).await;
     let username = resolve_username(uuid_input).await;
-    let skin_url = format!("http://127.0.0.1:{port}/textures/{undashed}.png");
+    let skin_url = skin_texture_url(uuid_input, port).await?;
 
     let model_json = if is_slim {
         r#","metadata":{"model":"slim"}"#
@@ -779,6 +802,14 @@ mod tests {
         assert!(accounts.contains_key("oiupoyt"));
     }
 
+    /// The skin server is started once per process on the runtime that first asks
+    /// for it, so every test that talks to it shares one runtime that outlives them
+    fn server_runtime() -> &'static tokio::runtime::Runtime {
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+        &RUNTIME
+    }
+
     fn isolate_launcher_dir() {
         oneclient_common::paths::set_launcher_dir(
             std::env::temp_dir().join(format!("oneclient-core-skin-test-{}", uuid::Uuid::new_v4())),
@@ -869,8 +900,50 @@ mod tests {
         assert!(!sig_str.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_skin_server_http_endpoints() {
+    // Minecraft caches downloaded skins by texture URL. With one fixed URL per
+    // player, a changed skin kept showing the previously cached one in game.
+    #[test]
+    fn a_new_skin_gets_a_new_texture_url() {
+        server_runtime().block_on(a_new_skin_gets_a_new_texture_url_inner());
+    }
+
+    async fn a_new_skin_gets_a_new_texture_url_inner() {
+        isolate_launcher_dir();
+        let port = ensure_skin_server().await.expect("skin server starts");
+        let uuid = "aaaaaaaa-bbbb-3ccc-8ddd-eeeeeeeeeeee";
+        register_launch_account(uuid, "Recolour");
+        let dir = oneclient_common::paths::skins_dir().unwrap();
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let skin_path = dir.join(format!("{uuid}.png"));
+
+        tokio::fs::write(&skin_path, b"first skin bytes").await.unwrap();
+        let first = skin_texture_url(uuid, port).await.expect("url for the first skin");
+        tokio::fs::write(&skin_path, b"second skin bytes").await.unwrap();
+        let second = skin_texture_url(uuid, port).await.expect("url for the second skin");
+
+        assert_ne!(first, second, "a changed skin must not reuse the cached texture URL");
+        assert!(second.starts_with(&format!("http://127.0.0.1:{port}/textures/")));
+        let served = reqwest::get(&second).await.unwrap().bytes().await.unwrap();
+        assert_eq!(&served[..], b"second skin bytes");
+        let legacy = reqwest::get(format!(
+            "http://127.0.0.1:{port}/textures/{}.png",
+            to_undashed_uuid(uuid)
+        ))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+        assert_eq!(&legacy[..], b"second skin bytes", "the plain URL keeps working");
+    }
+
+    #[test]
+    fn test_skin_server_http_endpoints() {
+        server_runtime().block_on(test_skin_server_http_endpoints_inner());
+    }
+
+    async fn test_skin_server_http_endpoints_inner() {
+        isolate_launcher_dir();
         let port = ensure_skin_server().await.expect("skin server starts");
         let client = reqwest::Client::new();
 
